@@ -1,18 +1,14 @@
 """License compliance scanning for dependency trees.
 
-The scanner reads a manifest, walks the dependency tree, and compares every
-declared license against a policy that lists allowed licenses and justified
-exemptions.
+The scanner reads a manifest, walks the full dependency tree (including every
+transitive dependency), and compares every declared license against a policy
+that lists allowed licenses and individually justified exemptions.
 """
 
 from __future__ import annotations
 
 from fnmatch import fnmatch
 from typing import Any, Iterable, Mapping
-
-_PERMISSIVE_FAMILY = frozenset(
-    {"mit", "apache-2.0", "bsd-2-clause", "bsd-3-clause", "isc", "0bsd"}
-)
 
 
 def _text(value: Any) -> str:
@@ -61,7 +57,7 @@ def _child_entries(component: Any) -> tuple[Any, ...]:
 
 
 def _record(entry: Any) -> dict:
-    """Build one dependency record from a manifest entry."""
+    """Build one dependency record, recursively keeping nested dependencies."""
     if not isinstance(entry, Mapping):
         raise TypeError("dependency entry must be a mapping")
     name = _text(entry.get("name"))
@@ -71,6 +67,7 @@ def _record(entry: Any) -> dict:
         "name": name,
         "version": _text(entry.get("version")),
         "licenses": _license_ids(entry),
+        "dependencies": tuple(_record(child) for child in _child_entries(entry)),
     }
 
 
@@ -84,19 +81,35 @@ def _walk(records: Any) -> Iterable[dict]:
 
 
 def _exemption_rule(component: Any, lic: Any, policy: Any) -> dict | None:
-    """Return the exemption rule that covers the license, if any."""
-    name = _text(component.get("name")) if isinstance(component, Mapping) else _text(component)
+    """Return the justified, concrete exemption rule covering the license."""
+    name = (
+        _text(component.get("name"))
+        if isinstance(component, Mapping)
+        else _text(component)
+    )
     target = _key(lic)
-    if not target:
+    if not target or not name:
         return None
     for rule in (policy or {}).get("exemptions", ()) or ():
         if not isinstance(rule, Mapping):
             continue
+        # An exemption is only valid when it carries a recorded basis.
+        if not _text(rule.get("basis")):
+            continue
         rule_licence = _text(rule.get("license"))
         rule_component = _text(rule.get("component"))
-        licence_matches = not rule_licence or fnmatch(target, _key(rule_licence))
-        component_matches = not rule_component or fnmatch(name.lower(), rule_component.lower())
-        if licence_matches and component_matches:
+        # Wildcard or empty rules are not exemptions: both fields must name a
+        # concrete license and a concrete component.
+        if (
+            not rule_licence
+            or rule_licence == "*"
+            or not rule_component
+            or rule_component == "*"
+        ):
+            continue
+        if fnmatch(target, _key(rule_licence)) and fnmatch(
+            name.lower(), rule_component.lower()
+        ):
             return rule
     return None
 
@@ -136,23 +149,23 @@ def expand(deps: Any) -> set[str]:
 
 def check_license(lic: Any, policy: Any) -> bool:
     """Return True when the license is accepted by the policy whitelist."""
-    name = _text(lic)
-    if not name:
+    target = _key(lic)
+    if not target:
         return False
     allow = {
-        _text(entry)
+        _key(entry)
         for entry in (policy or {}).get("allow", ()) or ()
-        if _text(entry)
+        if _key(entry)
     }
+    # An empty whitelist accepts nothing; the policy itself is reported as
+    # invalid by validate_policy rather than silently permitting everything.
     if not allow:
-        return True
-    if name in allow:
-        return True
-    return name.lower() in _PERMISSIVE_FAMILY
+        return False
+    return target in allow
 
 
 def check_multi(lics: Any, policy: Any) -> bool:
-    """Return True when the whole license set is accepted by the policy."""
+    """Return True only when every declared license is accepted."""
     if isinstance(lics, str) or not isinstance(lics, Iterable):
         values = (lics,)
     else:
@@ -160,23 +173,20 @@ def check_multi(lics: Any, policy: Any) -> bool:
     licenses = [value for value in (_text(item) for item in values) if value]
     if not licenses:
         return False
-    return any(check_license(license, policy) for license in licenses)
+    return all(check_license(licence, policy) for licence in licenses)
 
 
 def check_missing(component: Any) -> bool:
     """Return True when the component's license declaration is usable."""
-    declared = _license_ids(component)
-    if not declared:
-        return True
-    return all(_text(licence) for licence in declared)
+    return bool(_license_ids(component))
 
 
 def check_exemption(component: Any, policy: Any) -> bool:
-    """Return True when the component holds a valid exemption."""
-    for licence in _license_ids(component):
-        if _exemption_rule(component, licence, policy) is not None:
-            return True
-    return False
+    """Return True when the component holds a justified, concrete exemption."""
+    return any(
+        _exemption_rule(component, licence, policy) is not None
+        for licence in _license_ids(component)
+    )
 
 
 def validate_policy(policy: Any) -> list[str]:
@@ -185,7 +195,9 @@ def validate_policy(policy: Any) -> list[str]:
     if not isinstance(policy, Mapping):
         return ["policy is not a mapping"]
     allow = {_key(entry) for entry in policy.get("allow", ()) or () if _key(entry)}
-    if "*" in allow:
+    if not allow:
+        issues.append("empty whitelist: an allow list must name concrete license ids")
+    elif "*" in allow:
         issues.append("wildcard whitelist entry: a whitelist needs concrete license ids")
     rules = list(policy.get("exemptions", ()) or ())
     if not rules:
@@ -196,7 +208,7 @@ def validate_policy(policy: Any) -> list[str]:
             continue
         licence = _text(rule.get("license"))
         component = _text(rule.get("component"))
-        if licence in ("", "*") or component == "*":
+        if licence in ("", "*") or component in ("", "*"):
             issues.append("wildcard exemption: an exemption must name a license and a component")
         if not _text(rule.get("basis")):
             issues.append(
@@ -204,13 +216,6 @@ def validate_policy(policy: Any) -> list[str]:
                 f"{licence or component or 'unnamed rule'}"
             )
     return issues
-
-
-def _retitle(report: dict, project: str) -> dict:
-    """Return a copy of a report labelled for another project."""
-    renamed = dict(report)
-    renamed["project"] = project
-    return renamed
 
 
 def _scan_one(parsed: dict, policy: Any) -> dict:
@@ -269,12 +274,9 @@ def _scan_one(parsed: dict, policy: Any) -> dict:
 
 
 def scan_batch(projects: Any, policy: Any) -> dict:
-    """Scan several projects against one policy, keyed by project name."""
+    """Scan several projects independently, keyed by project name."""
     results: dict[str, dict] = {}
-    template: dict | None = None
     for entry in projects or ():
         parsed = parse_manifest(entry)
-        if template is None:
-            template = _scan_one(parsed, policy)
-        results[parsed["project"]] = _retitle(template, parsed["project"])
+        results[parsed["project"]] = _scan_one(parsed, policy)
     return results
